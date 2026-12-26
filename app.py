@@ -88,7 +88,8 @@ with st.sidebar:
     if st.button("Rebuild the index for a new evaluation", disabled=not key):
         try:
             with st.spinner("Encoding the policies again…"):
-                st.session_state.index, st.session_state.index_setup = build_index(client, records, cache_dir=tempfile.mkdtemp(prefix="policy-evaluation-"))
+                new_folder = tempfile.mkdtemp(prefix="policy-evaluation-")
+                st.session_state.index, st.session_state.index_setup = patiently(lambda: build_index(client, records, cache_dir=new_folder), st.empty())
             index = st.session_state.index
             show_index(index_box)
         except PolicyError as exc:
