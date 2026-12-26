@@ -4,7 +4,7 @@ import os
 import tempfile
 import time
 import streamlit as st
-from policy_engine import DEFAULT_MODEL, DEFAULT_EMBEDDING, EMBEDDING_ESTIMATE_METHOD, estimate_embedding_tokens, Gemini, PolicyError, QuotaError, load_policies, build_index, answer
+from policy_engine import DEFAULT_MODEL, DEFAULT_EMBEDDING, EMBEDDING_ESTIMATE_METHOD, estimate_embedding_tokens, Gemini, PolicyError, TryAgainError, load_policies, build_index, answer
 
 st.set_page_config(page_title="Company Policy Assistant", page_icon="📖", layout="wide")
 
@@ -34,15 +34,15 @@ def prepare_index():
 
 
 def patiently(task, note):
-    """Google's free quota starts again every minute, so wait and try again before giving up."""
+    """Gemini can be busy, and the free quota starts again every minute. Wait and try again before giving up."""
     for attempt in range(3):
         try:
             return task()
-        except QuotaError as exc:
+        except TryAgainError as exc:
             if attempt == 2 or exc.wait is None:
                 raise
             for left in range(exc.wait, 0, -1):
-                note.info(f"Google's free limit is reached for this minute. Trying again in {left} seconds…")
+                note.info(f"{exc.reason} Trying again in {left} seconds…")
                 time.sleep(1)
             note.empty()
 

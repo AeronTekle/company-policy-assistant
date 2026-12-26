@@ -45,12 +45,12 @@ class PolicyError(RuntimeError):
     pass
 
 
-class QuotaError(PolicyError):
-    """Google's free quota is used up. wait = seconds until it is worth trying again,
-    or None when the quota for the whole day is used up."""
-    def __init__(self, message, wait=None):
+class TryAgainError(PolicyError):
+    """Google cannot answer right now. wait = seconds until it is worth trying again,
+    or None when the free quota for the whole day is used up."""
+    def __init__(self, message, wait, reason):
         super().__init__(message)
-        self.wait = wait
+        self.wait, self.reason = wait, reason
 
 
 def quota_wait(error):
@@ -148,7 +148,9 @@ class Gemini:
             explanations = {400: "Request/model configuration rejected.", 403: "API access denied; check the key and project.", 404: "Model unavailable; select a supported model ID.", 429: "Quota reached. Wait for reset or reduce requests.", 503: "Gemini is temporarily unavailable. Try again later."}
             message = f"Gemini HTTP {exc.code}: {explanations.get(exc.code, 'API request failed.')} No result was fabricated."
             if exc.code == 429:
-                raise QuotaError(message, quota_wait(exc)) from None
+                raise TryAgainError(message, quota_wait(exc), "Google's free limit is reached for this minute.") from None
+            if exc.code == 503:
+                raise TryAgainError(message, 3, "Gemini is busy.") from None
             raise PolicyError(message) from None
         except (URLError, TimeoutError, json.JSONDecodeError):
             raise PolicyError("Gemini connection timed out or returned an unreadable response.") from None
@@ -247,8 +249,8 @@ def build_index(client, records, cache_dir=ROOT / ".cache"):
             sources.update({r["id"]: source for r in missing})
             save()
             missing = []
-        except QuotaError:
-            raise  # Sending more requests would not help.
+        except TryAgainError:
+            raise  # Sending more requests now would not help.
         except PolicyError:
             pass  # The combined request was refused, so encode one policy at a time instead.
     for r in missing:
