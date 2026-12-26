@@ -6,6 +6,8 @@ Python assignment implementing three genuinely distinct approaches over the supp
 
 Fresh evaluation on 2026-11-01: all 98 policy embeddings rebuilt (63.1827 seconds; 4,425 exact embedding input tokens), followed by 10 questions / 30 answers with no API errors. Exact RAG query input counts averaged 16.1 tokens. Full context and RAG were each assessed as correct on 10/10 selected questions in a Codex-assisted review; rules scored 1 correct, 8 partly correct and 1 incorrect. No unsupported factual claims were identified in this sample. Mean response times were 0.9936 seconds for full context and 1.3158 seconds for RAG, including countTokens requests. Ten engine tests passed. See the latest two-paragraph [comparison](comparison.md), [reviewed evidence](results/evaluation_2026-11-01.json) and [unchanged raw export](results/raw_evaluation_2026-11-01.json). The October evaluation remains archived separately.
 
+Updated on 2026-12-26: the vector index is prepared automatically and shared by all visitors. Before, RAG did not work for a new visitor until a button was pressed. The 98 policies are now encoded in one request instead of 98, and the website waits and tries again when the free quota for the minute is used up. The evaluations were made before this change and have not been altered.
+
 Implemented: three methods, website, measurements, manual review, result download, resumable embedding setup, benchmark runner and Slack bot code.
 
 Verified on 2026-10-15: real Gemini responses for all three methods on the deployed website, ten questions with 30 reviewed answers, and a user-supplied Slack screenshot showing full-context generation with P095 in #aeron-policy-test. The student confirmed the lecturer invitation was sent. The public website was also opened in a separate browser session. Eight engine unit tests passed.
@@ -33,7 +35,7 @@ On Windows activate with `.venv\Scripts\activate` instead. Local Streamlit secre
 2. Create an app with repository `AeronTekle/company-policy-assistant`, branch `main`, entrypoint `app.py`.
 3. Select Python 3.11 or newer if a version selector is offered.
 4. In Advanced settings / Secrets paste the contents of `secrets.example.toml`, replacing only the key placeholder with your real Gemini key.
-5. Deploy. Open the website and click **Prepare vector index** before comparing all three methods.
+5. Deploy and open the website. The vector index is prepared automatically when the first visitor arrives, so all three methods work right away.
 
 Model IDs are configurable: both AI methods use the same `GEMINI_MODEL`. Default is `gemini-3.5-flash-lite`; the embedding default is `gemini-embedding-001`. Check your key's actual access and quota: https://ai.google.dev/gemini-api/docs/models and https://aistudio.google.com/. No automatic paid fallback is used. Account billing determines whether usage is free, so this code cannot guarantee free access. A 404 means choose an available model; a 429 means quota has been exceeded. Embedding setup can resume after an interruption.
 

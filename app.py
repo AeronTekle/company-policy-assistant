@@ -1,7 +1,10 @@
+import hashlib
 import json
 import os
+import tempfile
+import time
 import streamlit as st
-from policy_engine import DEFAULT_MODEL, DEFAULT_EMBEDDING, EMBEDDING_ESTIMATE_METHOD, estimate_embedding_tokens, Gemini, PolicyError, load_policies, build_index, answer
+from policy_engine import DEFAULT_MODEL, DEFAULT_EMBEDDING, EMBEDDING_ESTIMATE_METHOD, estimate_embedding_tokens, Gemini, PolicyError, QuotaError, load_policies, build_index, answer
 
 st.set_page_config(page_title="Company Policy Assistant", page_icon="📖", layout="wide")
 
@@ -18,9 +21,39 @@ def policies():
     return load_policies()
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
 def get_index(_client, embedding_model, fingerprint):
+    """The index for RAG. The first visitor builds it and everyone else shares it."""
     return build_index(_client, policies())
+
+
+def prepare_index():
+    fingerprint = hashlib.sha256(json.dumps(records).encode()).hexdigest()
+    st.session_state.index, st.session_state.index_setup = get_index(client, embedding_model, fingerprint)
+    return st.session_state.index
+
+
+def patiently(task, note):
+    """Google's free quota starts again every minute, so wait and try again before giving up."""
+    for attempt in range(3):
+        try:
+            return task()
+        except QuotaError as exc:
+            if attempt == 2 or exc.wait is None:
+                raise
+            for left in range(exc.wait, 0, -1):
+                note.info(f"Google's free limit is reached for this minute. Trying again in {left} seconds…")
+                time.sleep(1)
+            note.empty()
+
+
+def show_index(box):
+    with box.container():
+        st.success("Vector index ready")
+        with st.expander("Index setup measurements"):
+            st.json(st.session_state.index_setup)
+            st.caption("Index preparation is separate from per-question time. Missing token counts are not treated as zero.")
+            st.caption(f"Estimated policy embedding tokens: {sum(estimate_embedding_tokens(json.dumps(r)) for r in records):,}. {EMBEDDING_ESTIMATE_METHOD}. This describes the entire index, not tokens spent loading cached vectors.")
 
 
 def token(value):
@@ -45,28 +78,21 @@ with st.sidebar:
     if not key:
         st.warning("Add GEMINI_API_KEY in the app's Secrets settings to enable AI.")
     index = st.session_state.get("index")
-    fresh_index = st.checkbox("Rebuild embeddings for a fresh evaluation", value=False)
-    if st.button("Prepare vector index", disabled=not key):
+    if index is not None and st.session_state.index_setup["model"] != embedding_model:
+        index = None
+    index_box = st.empty()
+    if index is not None:
+        show_index(index_box)
+    elif client:
+        index_box.caption("The vector index is prepared automatically.")
+    if st.button("Rebuild the index for a new evaluation", disabled=not key):
         try:
-            with st.spinner("Encoding policies. Completed embeddings are saved for reuse…"):
-                import hashlib
-                fingerprint = hashlib.sha256(json.dumps(records).encode()).hexdigest()
-                if fresh_index:
-                    import tempfile
-                    st.session_state.index, st.session_state.index_setup = build_index(client, records, cache_dir=tempfile.mkdtemp(prefix="policy-evaluation-"))
-                else:
-                    st.session_state.index, st.session_state.index_setup = get_index(client, embedding_model, fingerprint)
+            with st.spinner("Encoding the policies again…"):
+                st.session_state.index, st.session_state.index_setup = build_index(client, records, cache_dir=tempfile.mkdtemp(prefix="policy-evaluation-"))
             index = st.session_state.index
+            show_index(index_box)
         except PolicyError as exc:
             st.error(str(exc))
-    if index is not None and st.session_state.get("index_setup", {}).get("model") != embedding_model:
-        index = None
-    if index is not None:
-        st.success("Vector index ready")
-        with st.expander("Index setup measurements"):
-            st.json(st.session_state.index_setup)
-            st.caption("Index preparation is separate from per-question time. Missing token counts are not treated as zero.")
-            st.caption(f"Estimated policy embedding tokens: {sum(estimate_embedding_tokens(json.dumps(r)) for r in records):,}. {EMBEDDING_ESTIMATE_METHOD}. This describes the entire index, not tokens spent loading cached vectors.")
 
 with st.form("question"):
     question = st.text_input("Ask a company policy question", value="How many vacation days do employees receive?", max_chars=2000)
@@ -76,11 +102,15 @@ if submitted:
         st.warning("Enter a question first.")
     else:
         results = []
+        note = st.empty()
         # Sequential calls are friendlier to a free-tier quota. No result cache.
         for method in ("rules", "full_context", "rag"):
             try:
                 with st.spinner(f"Running {method}…"):
-                    result = answer(question, method, records, client, index)
+                    if method == "rag" and client and index is None:
+                        index = patiently(prepare_index, note)
+                        show_index(index_box)
+                    result = patiently(lambda: answer(question, method, records, client, index), note)
                 results.append(result)
             except PolicyError as exc:
                 results.append({"method": method, "error": str(exc), "question": question})
@@ -227,3 +257,11 @@ with st.expander("Embedding usage diagnostic"):
             st.info("The embedding request succeeded, but no exact token count was returned.")
         st.json(probe)
         st.download_button("Download embedding diagnostic", json.dumps(probe, indent=2), "embedding_diagnostic.json", "application/json")
+
+# Prepare the index while the visitor reads the page, so RAG is ready for the first question.
+if client and index is None:
+    try:
+        prepare_index()
+        show_index(index_box)
+    except PolicyError:
+        pass  # Tried again when a question is asked.

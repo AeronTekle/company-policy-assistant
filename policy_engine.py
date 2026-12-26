@@ -45,6 +45,26 @@ class PolicyError(RuntimeError):
     pass
 
 
+class QuotaError(PolicyError):
+    """Google's free quota is used up. wait = seconds until it is worth trying again,
+    or None when the quota for the whole day is used up."""
+    def __init__(self, message, wait=None):
+        super().__init__(message)
+        self.wait = wait
+
+
+def quota_wait(error):
+    """Read only the waiting time from Google's error. The rest is not kept or shown."""
+    try:
+        text = json.dumps(json.load(error))
+    except (ValueError, OSError):
+        return 30
+    if "PerDay" in text:
+        return None
+    seconds = re.search(r'"retryDelay": "(\d+)', text)
+    return min(int(seconds[1]) + 1, 60) if seconds else 30
+
+
 def load_policies(path=ROOT / "company_policies.csv"):
     with open(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
@@ -126,15 +146,40 @@ class Gemini:
         except HTTPError as exc:
             # Do not print request headers or raw provider error bodies: they may contain secrets.
             explanations = {400: "Request/model configuration rejected.", 403: "API access denied; check the key and project.", 404: "Model unavailable; select a supported model ID.", 429: "Quota reached. Wait for reset or reduce requests.", 503: "Gemini is temporarily unavailable. Try again later."}
-            raise PolicyError(f"Gemini HTTP {exc.code}: {explanations.get(exc.code, 'API request failed.')} No result was fabricated.") from None
+            message = f"Gemini HTTP {exc.code}: {explanations.get(exc.code, 'API request failed.')} No result was fabricated."
+            if exc.code == 429:
+                raise QuotaError(message, quota_wait(exc)) from None
+            raise PolicyError(message) from None
         except (URLError, TimeoutError, json.JSONDecodeError):
             raise PolicyError("Gemini connection timed out or returned an unreadable response.") from None
 
-    def embed(self, text, document=False):
+    def embedding_body(self, text, document):
         body = {"model": f"models/{self.embedding_model}", "content": {"parts": [{"text": text}]}}
         # Task types supported by this text embedding model. Other models use plain text.
         if self.embedding_model == "gemini-embedding-001":
             body["taskType"] = "RETRIEVAL_DOCUMENT" if document else "RETRIEVAL_QUERY"
+        return body
+
+    def embed_policies(self, texts):
+        """Encode all policies in one request. One request per policy took about a minute."""
+        bodies = [self.embedding_body(text, document=True) for text in texts]
+        response = self.request(self.embedding_model, "batchEmbedContents", {"requests": bodies})
+        vectors = [e.get("values") for e in response.get("embeddings", [])]
+        if len(vectors) != len(texts):
+            raise PolicyError("Gemini did not return one embedding for each policy.")
+        for vector in vectors:
+            normalize(vector)
+        count, source = response.get("usageMetadata", {}).get("promptTokenCount"), "api_usage_metadata"
+        if count is None:
+            try:
+                counted = self.request(self.embedding_model, "countTokens", {"contents": [b["content"] for b in bodies]})
+                count, source = counted.get("totalTokens"), "api_count_tokens"
+            except PolicyError:
+                pass  # Counting failure must not discard the embeddings.
+        return vectors, count, source if count is not None else "not_reported"
+
+    def embed(self, text, document=False):
+        body = self.embedding_body(text, document)
         response = self.request(self.embedding_model, "embedContent", body)
         vector = response.get("embedding", {}).get("values")
         normalize(vector)
@@ -178,33 +223,49 @@ class Gemini:
 
 
 def build_index(client, records, cache_dir=ROOT / ".cache"):
-    """Save each successful embedding so an interrupted setup can resume."""
+    """Encode the policies once. The vectors are saved, so a finished or interrupted setup can be reused."""
     started = time.perf_counter()
     fingerprint = hashlib.sha256(json.dumps({"model": client.embedding_model, "policies": records}, sort_keys=True).encode()).hexdigest()
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache = cache_dir / (fingerprint + ".json")
     data = json.loads(cache.read_text()) if cache.exists() else {"vectors": {}, "tokens": {}}
-    created = 0
-    for r in records:
-        if r["id"] not in data["vectors"]:
-            vector, count = client.embed(json.dumps(r), document=True)
-            data["vectors"][r["id"]] = vector
-            data["tokens"][r["id"]] = count
-            data.setdefault("token_sources", {})[r["id"]] = getattr(client, "last_embedding_count_source", "api_usage_metadata" if count is not None else "not_reported")
-            temporary = cache.with_suffix(".tmp")
-            temporary.write_text(json.dumps(data))
-            temporary.replace(cache)
-            created += 1
+    sources = data.setdefault("token_sources", {})
+
+    def save():
+        temporary = cache.with_suffix(".tmp")
+        temporary.write_text(json.dumps(data))
+        temporary.replace(cache)
+
+    missing = [r for r in records if r["id"] not in data["vectors"]]
+    created = len(missing)
+    if missing and hasattr(client, "embed_policies"):
+        try:
+            vectors, count, source = client.embed_policies([json.dumps(r) for r in missing])
+            data["vectors"].update({r["id"]: vector for r, vector in zip(missing, vectors)})
+            data["tokens"]["one_request"] = count  # One total for all policies in the request.
+            sources.update({r["id"]: source for r in missing})
+            save()
+            missing = []
+        except QuotaError:
+            raise  # Sending more requests would not help.
+        except PolicyError:
+            pass  # The combined request was refused, so encode one policy at a time instead.
+    for r in missing:
+        vector, count = client.embed(json.dumps(r), document=True)
+        data["vectors"][r["id"]] = vector
+        data["tokens"][r["id"]] = count
+        sources[r["id"]] = getattr(client, "last_embedding_count_source", "api_usage_metadata" if count is not None else "not_reported")
+        save()
     index = VectorIndex(records, [data["vectors"][r["id"]] for r in records])
-    counts = [data["tokens"].get(r["id"]) for r in records]
+    counts = list(data["tokens"].values())
     setup = {"model": client.embedding_model, "fingerprint": fingerprint,
              "seconds_this_load": round(time.perf_counter()-started, 4), "new_embeddings": created,
              "policy_count": len(records), "index_tokens": sum(counts) if all(v is not None for v in counts) else None,
              "index_tokens_estimate": sum(estimate_embedding_tokens(json.dumps(r)) for r in records),
              "embedding_estimate_method": EMBEDDING_ESTIMATE_METHOD,
              "index_tokens_source": "see_index_token_sources" if all(v is not None for v in counts) else "not_reported",
-             "index_token_sources": {r["id"]: data.get("token_sources", {}).get(r["id"], "api_usage_metadata" if data["tokens"].get(r["id"]) is not None else "not_reported") for r in records}}
+             "index_token_sources": {r["id"]: sources.get(r["id"], "api_usage_metadata" if data["tokens"].get(r["id"]) is not None else "not_reported") for r in records}}
     return index, setup
 
 
