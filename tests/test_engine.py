@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
-from policy_engine import Gemini, PolicyError, QuotaError, VectorIndex, answer, build_index, load_policies, rules_search
+from policy_engine import Gemini, PolicyError, TryAgainError, VectorIndex, answer, build_index, load_policies, rules_search
 
 
 class EngineTests(unittest.TestCase):
@@ -126,13 +126,13 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(embed.call_count, 3)
         self.assertEqual(setup['index_tokens'], 135)
 
-    def test_waiting_time_is_read_from_a_quota_error(self):
-        def error(quota):
+    def test_waiting_time_when_google_cannot_answer(self):
+        def error(code, quota):
             details = [{'violations': [{'quotaId': quota}]}, {'retryDelay': '12s'}]
-            return HTTPError('url', 429, 'Too many requests', {}, io.BytesIO(json.dumps({'error': {'details': details}}).encode()))
-        for quota, wait in [('RequestsPerMinute', 13), ('RequestsPerDay', None)]:
-            with self.subTest(quota=quota), patch('policy_engine.urlopen', side_effect=error(quota)):
-                with self.assertRaises(QuotaError) as caught:
+            return HTTPError('url', code, 'Error', {}, io.BytesIO(json.dumps({'error': {'details': details}}).encode()))
+        for code, quota, wait in [(429, 'RequestsPerMinute', 13), (429, 'RequestsPerDay', None), (503, '', 3)]:
+            with self.subTest(code=code, quota=quota), patch('policy_engine.urlopen', side_effect=error(code, quota)):
+                with self.assertRaises(TryAgainError) as caught:
                     Gemini('test-key').embed('Example?')
                 self.assertEqual(caught.exception.wait, wait)
                 self.assertNotIn('test-key', str(caught.exception))
