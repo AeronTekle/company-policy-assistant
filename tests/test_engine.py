@@ -1,7 +1,10 @@
+import io
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
-from policy_engine import Gemini, PolicyError, VectorIndex, answer, build_index, load_policies, rules_search
+from urllib.error import HTTPError
+from policy_engine import Gemini, PolicyError, QuotaError, VectorIndex, answer, build_index, load_policies, rules_search
 
 
 class EngineTests(unittest.TestCase):
@@ -104,6 +107,35 @@ class EngineTests(unittest.TestCase):
             parsed, usage = client.generate('Vacation?', self.records)
         self.assertEqual(parsed['answer'], '15 days')
         self.assertEqual(usage['totalTokenCount'], 20)
+
+    def test_all_policies_are_encoded_in_one_request(self):
+        client = Gemini('test-key')
+        batch = {'embeddings': [{'values': [1, 0]}, {'values': [0, 1]}]}
+        with tempfile.TemporaryDirectory() as directory, patch.object(client, 'request', side_effect=[batch, {'totalTokens': 90}]) as request:
+            index, setup = build_index(client, self.records[:2], directory)
+            build_index(client, self.records[:2], directory)  # The saved vectors are reused.
+        self.assertEqual([call.args[1] for call in request.call_args_list], ['batchEmbedContents', 'countTokens'])
+        self.assertEqual(index.search([0, 1], 1)[0]['policy'], self.records[1])
+        self.assertEqual(setup['new_embeddings'], 2)
+        self.assertEqual(setup['index_tokens'], 90)
+
+    def test_policies_are_encoded_one_at_a_time_if_the_combined_request_is_refused(self):
+        client = Gemini('test-key')
+        with tempfile.TemporaryDirectory() as directory, patch.object(client, 'embed_policies', side_effect=PolicyError('Refused')), patch.object(client, 'embed', return_value=([1, 0], 45)) as embed:
+            _, setup = build_index(client, self.records[:3], directory)
+        self.assertEqual(embed.call_count, 3)
+        self.assertEqual(setup['index_tokens'], 135)
+
+    def test_waiting_time_is_read_from_a_quota_error(self):
+        def error(quota):
+            details = [{'violations': [{'quotaId': quota}]}, {'retryDelay': '12s'}]
+            return HTTPError('url', 429, 'Too many requests', {}, io.BytesIO(json.dumps({'error': {'details': details}}).encode()))
+        for quota, wait in [('RequestsPerMinute', 13), ('RequestsPerDay', None)]:
+            with self.subTest(quota=quota), patch('policy_engine.urlopen', side_effect=error(quota)):
+                with self.assertRaises(QuotaError) as caught:
+                    Gemini('test-key').embed('Example?')
+                self.assertEqual(caught.exception.wait, wait)
+                self.assertNotIn('test-key', str(caught.exception))
 
 
 if __name__ == '__main__':
