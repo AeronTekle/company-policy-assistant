@@ -149,7 +149,7 @@ class Gemini:
             message = f"Gemini HTTP {exc.code}: {explanations.get(exc.code, 'API request failed.')} No result was fabricated."
             if exc.code == 429:
                 raise TryAgainError(message, quota_wait(exc), "Google's free limit is reached for this minute.") from None
-            if exc.code == 503:
+            if exc.code in (500, 503, 504):  # Short problems on Google's side.
                 raise TryAgainError(message, 3, "Gemini is busy.") from None
             raise PolicyError(message) from None
         except (URLError, TimeoutError, json.JSONDecodeError):
